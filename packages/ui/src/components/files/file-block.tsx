@@ -4,7 +4,10 @@ import { useState } from 'react';
 import { LocalFileNode } from '@colanode/client/types';
 import { FileIcon } from '@colanode/ui/components/files/file-icon';
 import { FilePreview } from '@colanode/ui/components/files/file-preview';
-import { ImageLightbox } from '@colanode/ui/components/files/image-lightbox';
+import {
+  ImageLightbox,
+  LightboxItem,
+} from '@colanode/ui/components/files/image-lightbox';
 import { Link } from '@colanode/ui/components/ui/link';
 import { useWorkspace } from '@colanode/ui/contexts/workspace';
 import { canPreviewFile } from '@colanode/ui/lib/files';
@@ -12,18 +15,20 @@ import { canPreviewFile } from '@colanode/ui/lib/files';
 interface FileBlockProps {
   id: string;
   /**
-   * Returns the ids of the files around this one (e.g. every file of the
-   * document, in order), so the image viewer can navigate between images.
+   * Returns the items around this file (e.g. every image and diagram of the
+   * document, in order), so the image viewer can navigate between them.
    */
-  getGalleryIds?: () => string[];
+  getLightboxItems?: () => LightboxItem[];
 }
 
 const previewClassName =
   'flex h-72 max-h-72 max-w-lg w-full cursor-pointer overflow-hidden rounded-md p-2 hover:bg-muted/50 items-center justify-center';
 
-export const FileBlock = ({ id, getGalleryIds }: FileBlockProps) => {
+export const FileBlock = ({ id, getLightboxItems }: FileBlockProps) => {
   const workspace = useWorkspace();
-  const [galleryIds, setGalleryIds] = useState<string[] | null>(null);
+  const [lightboxItems, setLightboxItems] = useState<LightboxItem[] | null>(
+    null
+  );
 
   const fileGetQuery = useLiveQuery(
     (q) =>
@@ -46,27 +51,30 @@ export const FileBlock = ({ id, getGalleryIds }: FileBlockProps) => {
   const canPreview = canPreviewFile(file.subtype);
 
   if (file.subtype === 'image') {
+    const openLightbox = () =>
+      setLightboxItems(getLightboxItems?.() ?? [{ type: 'file', key: id, id }]);
+
     return (
       <>
         <div
           role="button"
           tabIndex={0}
           className={previewClassName}
-          onClick={() => setGalleryIds(getGalleryIds?.() ?? [id])}
+          onClick={() => openLightbox()}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
-              setGalleryIds(getGalleryIds?.() ?? [id]);
+              openLightbox();
             }
           }}
         >
           <FilePreview file={file} />
         </div>
-        {galleryIds && (
+        {lightboxItems && (
           <ImageLightbox
-            fileIds={galleryIds}
-            initialFileId={id}
-            onClose={() => setGalleryIds(null)}
+            items={lightboxItems}
+            initialKey={id}
+            onClose={() => setLightboxItems(null)}
           />
         )}
       </>

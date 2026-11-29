@@ -1,17 +1,20 @@
 import { VisuallyHidden } from '@radix-ui/react-visually-hidden';
 import { inArray, useLiveQuery as useDbLiveQuery } from '@tanstack/react-db';
 import { useNavigate } from '@tanstack/react-router';
+import { type Editor } from '@tiptap/core';
 import {
   ChevronLeft,
   ChevronRight,
   Info,
   RotateCcw,
+  Workflow,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
   PointerEvent as ReactPointerEvent,
+  ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -20,6 +23,7 @@ import {
 } from 'react';
 
 import { DownloadStatus, LocalFileNode } from '@colanode/client/types';
+import { EditorNodeTypes } from '@colanode/core';
 import { FileDownloadProgress } from '@colanode/ui/components/files/file-download-progress';
 import { FileSaveButton } from '@colanode/ui/components/files/file-save-button';
 import { FileImageThumbnail } from '@colanode/ui/components/files/file-thumbnail';
@@ -29,14 +33,56 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@colanode/ui/components/ui/dialog';
+import { Spinner } from '@colanode/ui/components/ui/spinner';
 import { useWorkspace } from '@colanode/ui/contexts/workspace';
 import { useLiveQuery } from '@colanode/ui/hooks/use-live-query';
+import { plantUmlLanguage } from '@colanode/ui/lib/diagram-languages';
+import { svgToDataUrl } from '@colanode/ui/lib/svg';
 import { cn } from '@colanode/ui/lib/utils';
 
 const MIN_SCALE = 1;
 const MAX_SCALE = 8;
 const BUTTON_ZOOM_FACTOR = 1.5;
 const DOUBLE_CLICK_SCALE = 2.5;
+const SWIPE_THRESHOLD = 60;
+// Diagrams are vector images: they may be enlarged to fit the screen.
+const MAX_DIAGRAM_FIT = 3;
+
+/** Something the lightbox can show: a file (only images are kept) or a diagram. */
+export type LightboxItem =
+  | { type: 'file'; key: string; id: string }
+  | { type: 'plantuml'; key: string; code: string };
+
+type Slide =
+  | { type: 'file'; key: string; file: LocalFileNode }
+  | { type: 'plantuml'; key: string; code: string };
+
+/**
+ * Images and PlantUML diagrams of an editor document, in order. Keys of
+ * diagrams without id are based on their position.
+ */
+export const getEditorLightboxItems = (editor: Editor): LightboxItem[] => {
+  const items: LightboxItem[] = [];
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name === EditorNodeTypes.File && node.attrs.id) {
+      items.push({ type: 'file', key: node.attrs.id, id: node.attrs.id });
+    } else if (
+      node.type.name === EditorNodeTypes.PlantUml &&
+      typeof node.attrs.code === 'string' &&
+      node.attrs.code.trim().length > 0
+    ) {
+      items.push({
+        type: 'plantuml',
+        key: getPlantUmlLightboxKey(node.attrs.id, pos),
+        code: node.attrs.code,
+      });
+    }
+  });
+  return items;
+};
+
+export const getPlantUmlLightboxKey = (id: string | null, pos: number) =>
+  id ?? `plantuml-${pos}`;
 
 interface Transform {
   scale: number;
@@ -50,19 +96,24 @@ const clamp = (value: number, min: number, max: number) =>
   Math.min(Math.max(value, min), max);
 
 interface ImageLightboxProps {
-  /** File ids in display order; non-image files are ignored. */
-  fileIds: string[];
-  initialFileId: string;
+  /** Items in display order; non-image files are ignored. */
+  items: LightboxItem[];
+  initialKey: string;
   onClose: () => void;
 }
 
 export const ImageLightbox = ({
-  fileIds,
-  initialFileId,
+  items,
+  initialKey,
   onClose,
 }: ImageLightboxProps) => {
   const workspace = useWorkspace();
   const navigate = useNavigate();
+
+  const fileIds = useMemo(
+    () => items.flatMap((item) => (item.type === 'file' ? [item.id] : [])),
+    [items]
+  );
 
   const filesQuery = useDbLiveQuery(
     (q) =>
@@ -72,41 +123,44 @@ export const ImageLightbox = ({
     [workspace.userId, fileIds]
   );
 
-  // Keep the document order, only images.
-  const images = useMemo(() => {
+  // Keep the document order: images and diagrams.
+  const slides = useMemo(() => {
     const byId = new Map(
       (filesQuery.data ?? []).map((node) => [node.id, node])
     );
-    return fileIds.flatMap((id) => {
-      const node = byId.get(id);
+    return items.flatMap((item): Slide[] => {
+      if (item.type === 'plantuml') {
+        return [item];
+      }
+      const node = byId.get(item.id);
       return node?.type === 'file' && node.subtype === 'image'
-        ? [node as LocalFileNode]
+        ? [{ type: 'file', key: item.key, file: node as LocalFileNode }]
         : [];
     });
-  }, [filesQuery.data, fileIds]);
+  }, [filesQuery.data, items]);
 
-  const [currentId, setCurrentId] = useState(initialFileId);
+  const [currentKey, setCurrentKey] = useState(initialKey);
   const index = Math.max(
-    images.findIndex((image) => image.id === currentId),
+    slides.findIndex((slide) => slide.key === currentKey),
     0
   );
-  const current = images[index];
-  const count = images.length;
+  const current = slides[index];
+  const count = slides.length;
 
   const goTo = useCallback(
     (offset: number) => {
       if (count < 2) {
         return;
       }
-      const next = images[(index + offset + count) % count];
+      const next = slides[(index + offset + count) % count];
       if (next) {
-        setCurrentId(next.id);
+        setCurrentKey(next.key);
       }
     },
-    [images, index, count]
+    [slides, index, count]
   );
 
-  const zoom = useImageZoom(current?.id);
+  const zoom = useImageZoom(current?.key);
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
     switch (event.key) {
@@ -132,6 +186,9 @@ export const ImageLightbox = ({
     event.preventDefault();
   };
 
+  const title = current ? getSlideTitle(current) : 'Image';
+  const currentFile = current?.type === 'file' ? current.file : null;
+
   return (
     <Dialog open={true} onOpenChange={(open) => !open && onClose()}>
       <DialogContent
@@ -140,7 +197,7 @@ export const ImageLightbox = ({
         className="flex flex-col gap-0 p-0 w-screen h-screen max-w-none sm:max-w-none max-h-none rounded-none border-none bg-black/95 text-white"
       >
         <VisuallyHidden>
-          <DialogTitle>{current?.name ?? 'Image'}</DialogTitle>
+          <DialogTitle>{title}</DialogTitle>
           <DialogDescription>
             Image viewer. Use the arrow keys to navigate and + / - to zoom.
           </DialogDescription>
@@ -148,9 +205,7 @@ export const ImageLightbox = ({
 
         <div className="flex flex-row items-center gap-2 px-4 py-2 z-10">
           <div className="flex flex-col min-w-0 grow">
-            <span className="text-sm font-medium truncate">
-              {current?.name}
-            </span>
+            <span className="text-sm font-medium truncate">{title}</span>
             {count > 1 && (
               <span className="text-xs text-white/60">
                 {index + 1} / {count}
@@ -181,7 +236,7 @@ export const ImageLightbox = ({
           >
             <RotateCcw className="size-5" />
           </ToolbarButton>
-          {current && (
+          {currentFile && (
             <>
               <ToolbarButton
                 label="File details"
@@ -190,14 +245,14 @@ export const ImageLightbox = ({
                   navigate({
                     from: '/workspace/$userId/$nodeId',
                     to: 'modal/$modalNodeId',
-                    params: { modalNodeId: current.id },
+                    params: { modalNodeId: currentFile.id },
                   });
                 }}
               >
                 <Info className="size-5" />
               </ToolbarButton>
               <div className="text-foreground">
-                <FileSaveButton file={current} />
+                <FileSaveButton file={currentFile} />
               </div>
             </>
           )}
@@ -208,12 +263,13 @@ export const ImageLightbox = ({
 
         <div className="relative grow overflow-hidden">
           {current && (
-            <LightboxImage
-              key={current.id}
-              file={current}
-              zoom={zoom}
-              onSwipe={goTo}
-            />
+            <SlideViewport key={current.key} zoom={zoom} onSwipe={goTo}>
+              {current.type === 'file' ? (
+                <FileImage file={current.file} zoom={zoom} />
+              ) : (
+                <PlantUmlImage code={current.code} zoom={zoom} />
+              )}
+            </SlideViewport>
           )}
           {count > 1 && (
             <>
@@ -225,13 +281,13 @@ export const ImageLightbox = ({
 
         {count > 1 && (
           <div className="flex flex-row justify-center gap-2 overflow-x-auto px-4 py-3">
-            {images.map((image, i) => (
+            {slides.map((slide, i) => (
               <button
-                key={image.id}
+                key={slide.key}
                 type="button"
-                aria-label={image.name}
+                aria-label={getSlideTitle(slide)}
                 aria-current={i === index}
-                onClick={() => setCurrentId(image.id)}
+                onClick={() => setCurrentKey(slide.key)}
                 className={cn(
                   'shrink-0 rounded-md border-2 p-0.5 transition-opacity',
                   i === index
@@ -239,11 +295,17 @@ export const ImageLightbox = ({
                     : 'border-transparent opacity-50 hover:opacity-90'
                 )}
               >
-                <FileImageThumbnail
-                  userId={workspace.userId}
-                  file={image}
-                  className="size-14 object-cover"
-                />
+                {slide.type === 'file' ? (
+                  <FileImageThumbnail
+                    userId={workspace.userId}
+                    file={slide.file}
+                    className="size-14 object-cover"
+                  />
+                ) : (
+                  <div className="flex size-14 items-center justify-center rounded-sm bg-white/10">
+                    <Workflow className="size-6" />
+                  </div>
+                )}
               </button>
             ))}
           </div>
@@ -252,6 +314,9 @@ export const ImageLightbox = ({
     </Dialog>
   );
 };
+
+const getSlideTitle = (slide: Slide) =>
+  slide.type === 'file' ? slide.file.name : 'PlantUML diagram';
 
 const ToolbarButton = ({
   label,
@@ -262,7 +327,7 @@ const ToolbarButton = ({
   label: string;
   onClick: () => void;
   disabled?: boolean;
-  children: React.ReactNode;
+  children: ReactNode;
 }) => (
   <button
     type="button"
@@ -303,33 +368,33 @@ const NavButton = ({
 type ImageZoom = ReturnType<typeof useImageZoom>;
 
 /**
- * Zoom/pan state. The image is centered in the viewport and transformed with
- * translate(x, y) scale(s) around its center; points are expressed relative to
- * the viewport center.
+ * Zoom/pan state. The content is centered in the viewport and transformed
+ * with translate(x, y) scale(s) around its center; points are expressed
+ * relative to the viewport center.
  */
 const useImageZoom = (resetKey: string | undefined) => {
   const [transform, setTransform] = useState<Transform>(IDENTITY);
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const imageRef = useRef<HTMLImageElement | null>(null);
+  const contentRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setTransform(IDENTITY);
   }, [resetKey]);
 
-  // Keep the image covering the viewport when zoomed: no panning past edges.
+  // Keep the content covering the viewport when zoomed: no panning past edges.
   const constrain = useCallback((next: Transform): Transform => {
     const scale = clamp(next.scale, MIN_SCALE, MAX_SCALE);
     const viewport = viewportRef.current;
-    const image = imageRef.current;
-    if (!viewport || !image || scale === 1) {
+    const content = contentRef.current;
+    if (!viewport || !content || scale === 1) {
       return { scale, x: 0, y: 0 };
     }
     const maxX = Math.max(
-      (image.offsetWidth * scale - viewport.clientWidth) / 2,
+      (content.offsetWidth * scale - viewport.clientWidth) / 2,
       0
     );
     const maxY = Math.max(
-      (image.offsetHeight * scale - viewport.clientHeight) / 2,
+      (content.offsetHeight * scale - viewport.clientHeight) / 2,
       0
     );
     return {
@@ -379,9 +444,8 @@ const useImageZoom = (resetKey: string | undefined) => {
 
   return {
     transform,
-    setTransform,
     viewportRef,
-    imageRef,
+    contentRef,
     zoomAt,
     zoomBy,
     panBy,
@@ -390,25 +454,20 @@ const useImageZoom = (resetKey: string | undefined) => {
   };
 };
 
-const SWIPE_THRESHOLD = 60;
+const transformStyle = ({ x, y, scale }: Transform) => ({
+  transform: `translate(${x}px, ${y}px) scale(${scale})`,
+});
 
-const LightboxImage = ({
-  file,
+/** Handles wheel, drag, pinch, swipe and double-click gestures. */
+const SlideViewport = ({
   zoom,
   onSwipe,
+  children,
 }: {
-  file: LocalFileNode;
   zoom: ImageZoom;
   onSwipe: (offset: number) => void;
+  children: ReactNode;
 }) => {
-  const workspace = useWorkspace();
-  const localFileQuery = useLiveQuery({
-    type: 'local.file.get',
-    fileId: file.id,
-    userId: workspace.userId,
-    autoDownload: true,
-  });
-
   // Active pointers, for drag (1 pointer) and pinch (2 pointers).
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<{
@@ -416,7 +475,6 @@ const LightboxImage = ({
     lastX: number;
     lastY: number;
     pinchDistance: number | null;
-    moved: boolean;
   } | null>(null);
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
 
@@ -455,7 +513,6 @@ const LightboxImage = ({
       lastX: event.clientX,
       lastY: event.clientY,
       pinchDistance: pinchDistance(),
-      moved: gesture.current?.moved ?? false,
     };
   };
 
@@ -477,7 +534,6 @@ const LightboxImage = ({
         zoomAt(distance / g.pinchDistance, center.x, center.y);
       }
       g.pinchDistance = distance;
-      g.moved = true;
       return;
     }
 
@@ -485,9 +541,6 @@ const LightboxImage = ({
     const dy = event.clientY - g.lastY;
     g.lastX = event.clientX;
     g.lastY = event.clientY;
-    if (Math.abs(event.clientX - g.startX) > 3) {
-      g.moved = true;
-    }
     if (zoom.transform.scale > 1) {
       panBy(dx, dy);
     }
@@ -503,7 +556,7 @@ const LightboxImage = ({
       g.pinchDistance = pinchDistance();
       return;
     }
-    // Horizontal swipe changes image when not zoomed.
+    // Horizontal swipe changes slide when not zoomed.
     const swipe = event.clientX - g.startX;
     if (zoom.transform.scale === 1 && Math.abs(swipe) > SWIPE_THRESHOLD) {
       onSwipe(swipe < 0 ? 1 : -1);
@@ -520,9 +573,6 @@ const LightboxImage = ({
     zoomAt(DOUBLE_CLICK_SCALE, x, y);
   };
 
-  const localFile = localFileQuery.data;
-  const { scale, x, y } = zoom.transform;
-
   return (
     <div
       ref={(element) => {
@@ -531,7 +581,9 @@ const LightboxImage = ({
       }}
       className={cn(
         'flex h-full w-full items-center justify-center overflow-hidden touch-none select-none p-4',
-        scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'
+        zoom.transform.scale > 1
+          ? 'cursor-grab active:cursor-grabbing'
+          : 'cursor-zoom-in'
       )}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -539,21 +591,131 @@ const LightboxImage = ({
       onPointerCancel={onPointerUp}
       onDoubleClick={onDoubleClick}
     >
-      {localFile?.downloadStatus === DownloadStatus.Completed &&
-      localFile.url ? (
-        <img
-          ref={zoom.imageRef}
-          src={localFile.url}
-          alt={file.name}
-          draggable={false}
-          className="max-h-full max-w-full object-contain will-change-transform"
-          style={{
-            transform: `translate(${x}px, ${y}px) scale(${scale})`,
-          }}
-        />
-      ) : localFile ? (
-        <FileDownloadProgress progress={localFile.downloadProgress} />
-      ) : null}
+      {children}
+    </div>
+  );
+};
+
+const FileImage = ({
+  file,
+  zoom,
+}: {
+  file: LocalFileNode;
+  zoom: ImageZoom;
+}) => {
+  const workspace = useWorkspace();
+  const localFileQuery = useLiveQuery({
+    type: 'local.file.get',
+    fileId: file.id,
+    userId: workspace.userId,
+    autoDownload: true,
+  });
+
+  const localFile = localFileQuery.data;
+  if (localFile?.downloadStatus === DownloadStatus.Completed && localFile.url) {
+    return (
+      <img
+        ref={(element) => {
+          zoom.contentRef.current = element;
+        }}
+        src={localFile.url}
+        alt={file.name}
+        draggable={false}
+        className="max-h-full max-w-full object-contain"
+        style={transformStyle(zoom.transform)}
+      />
+    );
+  }
+
+  return localFile ? (
+    <FileDownloadProgress progress={localFile.downloadProgress} />
+  ) : null;
+};
+
+type DiagramState =
+  | { status: 'loading' }
+  | { status: 'ready'; src: string }
+  | { status: 'error'; message: string };
+
+const PlantUmlImage = ({ code, zoom }: { code: string; zoom: ImageZoom }) => {
+  const [state, setState] = useState<DiagramState>({ status: 'loading' });
+  const [size, setSize] = useState<{ width: number; height: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ status: 'loading' });
+    // Light theme: the diagram is shown on a white card.
+    plantUmlLanguage
+      .render(code, { dark: false })
+      .then((svg) => {
+        if (!cancelled) {
+          setState({ status: 'ready', src: svgToDataUrl(svg) });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setState({
+            status: 'error',
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
+
+  if (state.status === 'loading') {
+    return <Spinner />;
+  }
+
+  if (state.status === 'error') {
+    return (
+      <pre className="max-w-2xl whitespace-pre-wrap rounded-md border border-red-400/50 p-3 text-xs text-red-300">
+        {state.message}
+      </pre>
+    );
+  }
+
+  return (
+    <div
+      ref={(element) => {
+        zoom.contentRef.current = element;
+      }}
+      className="rounded-md bg-white p-4"
+      style={transformStyle(zoom.transform)}
+    >
+      <img
+        src={state.src}
+        alt="PlantUML diagram"
+        draggable={false}
+        className="max-w-none"
+        style={size ?? { visibility: 'hidden' }}
+        onLoad={(event) => {
+          // Fit the diagram to the viewport (vector: upscaling stays sharp).
+          const image = event.currentTarget;
+          const viewport = zoom.viewportRef.current;
+          if (!viewport || !image.naturalWidth || !image.naturalHeight) {
+            return;
+          }
+          // Viewport padding (p-4) and card padding (p-4).
+          const available = {
+            width: viewport.clientWidth - 64,
+            height: viewport.clientHeight - 64,
+          };
+          const fit = Math.min(
+            available.width / image.naturalWidth,
+            available.height / image.naturalHeight,
+            MAX_DIAGRAM_FIT
+          );
+          setSize({
+            width: image.naturalWidth * fit,
+            height: image.naturalHeight * fit,
+          });
+        }}
+      />
     </div>
   );
 };
